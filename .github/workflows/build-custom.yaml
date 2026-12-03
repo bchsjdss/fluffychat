@@ -232,7 +232,7 @@ jobs:
           sha256sum *.apk *.tar.gz *.exe *.zip > SHA256SUMS.txt
           ls -lh
           cat SHA256SUMS.txt BUILD-INFO.txt
-      - uses: softprops/action-gh-release@v3.0.4
+      - uses: softprops/action-gh-release@v3.0.5
         with:
           files: dist/**
           body_path: dist/BUILD-INFO.txt
