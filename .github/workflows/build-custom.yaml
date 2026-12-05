@@ -134,15 +134,25 @@ jobs:
         run: |
           APKSIGNER=$(ls -d "$ANDROID_HOME"/build-tools/*/apksigner | sort -V | tail -1)
           : > android-signature.txt
+          # apksigner 各版本的 --print-certs 标签不统一（"Signer #1 ..." / "Signer (v2) ..."），
+          # 只按「64 位十六进制指纹」取值，取不到就硬失败 —— 以前用标签 sed，标签一变就写入空值，
+          # 而下面的张数检查把空行也算作 1 张证书，于是静默通过。
           for apk in build/app/outputs/apk/release/*.apk; do
-            "$APKSIGNER" verify --print-certs "$apk" | sed -n 's/^Signer #1 certificate SHA-256 digest: //p' \
-              | sed "s|^|$(basename "$apk"): |" | tee -a android-signature.txt
+            raw=$("$APKSIGNER" verify --print-certs "$apk" 2>/dev/null)
+            fp=$(printf '%s\n' "$raw" | grep -oE '\b[0-9a-fA-F]{64}\b' | head -1 | tr 'A-F' 'a-f')
+            if [ -z "$fp" ]; then
+              echo "::error::读不出 $(basename "$apk") 的签名证书指纹，APK 可能未签名"
+              printf '%s\n' "$raw" | head -30
+              exit 1
+            fi
+            printf '%s: %s\n' "$(basename "$apk")" "$fp" | tee -a android-signature.txt
           done
           # 所有 ABI 必须是同一张证书，否则其中一个包装不上或升不了级
+          apk_count=$(ls -1 build/app/outputs/apk/release/*.apk | wc -l)
           digest=$(sed 's/^[^:]*: //' android-signature.txt | sort -u)
           count=$(printf '%s\n' "$digest" | wc -l)
-          if [ "$count" -ne 1 ]; then
-            echo "::error::APK 签名证书不一致（共 $count 张），无法覆盖升级"
+          if [ -z "$digest" ] || [ "$count" -ne 1 ] || [ "$(wc -l < android-signature.txt)" -ne "$apk_count" ]; then
+            echo "::error::APK 签名证书不一致或缺失（$apk_count 个包 / $count 张证书），无法覆盖升级"
             cat android-signature.txt
             exit 1
           fi
@@ -155,13 +165,19 @@ jobs:
           cd build/app/outputs/apk/release
           sha256sum *.apk > SHA256SUMS-android.txt
           cat SHA256SUMS-android.txt
+      # 先摊平到 dist/ 再上传：upload-artifact 会把多个上传路径的公共祖先之前的部分保留下来，
+      # 直接从 build/app/outputs/apk/release/ 上传会让 artifact 内部带 build/... 目录层级，
+      # release job 在 dist/ 根目录 glob *.apk 就会一个也找不到（bot9 的 release 就挂在这）。
+      - name: Stage android assets
+        run: |
+          mkdir -p dist
+          cp build/app/outputs/apk/release/*.apk build/app/outputs/apk/release/SHA256SUMS-android.txt \
+             android-signature.txt dist/
+          ls -lh dist
       - uses: actions/upload-artifact@v7
         with:
           name: fluffychat-android-apk
-          path: |
-            build/app/outputs/apk/release/*.apk
-            build/app/outputs/apk/release/SHA256SUMS-android.txt
-            android-signature.txt
+          path: dist/*
           if-no-files-found: error
 
   linux:
@@ -273,13 +289,19 @@ jobs:
             ForEach-Object { "$((Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower())  $($_.Name)" } |
             Set-Content build/windows/installer/SHA256SUMS-windows.txt -Encoding ascii
           Get-Content build/windows/installer/SHA256SUMS-windows.txt
+      # 同 android：先摊平到 dist/，否则 artifact 内会带 build/windows/installer/ 层级
+      - name: Stage windows assets
+        shell: bash
+        run: |
+          mkdir -p dist
+          cp build/windows/installer/fluffychat-windows-x64-setup.exe \
+             build/windows/installer/fluffychat-windows-x64.zip \
+             build/windows/installer/SHA256SUMS-windows.txt dist/ 2>/dev/null || cp build/windows/installer/* dist/
+          ls -lh dist
       - uses: actions/upload-artifact@v7
         with:
           name: fluffychat-windows
-          path: |
-            build/windows/installer/fluffychat-windows-x64-setup.exe
-            build/windows/installer/fluffychat-windows-x64.zip
-            build/windows/installer/SHA256SUMS-windows.txt
+          path: dist/*
           if-no-files-found: error
 
   release:
@@ -297,6 +319,9 @@ jobs:
       - name: Merge checksums and build info
         run: |
           cd dist
+          # 保底：artifact 万一带了目录层级，先整体摊平，否则下面的 glob 会静默落空
+          find . -mindepth 2 -type f -exec mv -f {} . \;
+          find . -mindepth 1 -type d -empty -delete
           # 按 ABI 拆分后是多个包，文件名带上架构；万一哪天退回 universal 包也能处理
           if [ -f app-release.apk ]; then
             mv app-release.apk "fluffychat-android-${GITHUB_REF_NAME}.apk"
@@ -326,6 +351,15 @@ jobs:
             echo "android signature: ${ANDROID_SIG:-unknown}"
           } > BUILD-INFO.txt
           rm -f SHA256SUMS-*.txt android-signature.txt
+          # 缺任何一类产物都硬失败，别让 Release 悄悄少一个平台
+          for pat in '*.apk' '*.tar.gz' '*.exe' '*.zip'; do
+            set -- $pat
+            if [ ! -e "$1" ]; then
+              echo "::error::dist/ 里没有 $pat，产物不完整，拒绝发 Release"
+              ls -lh
+              exit 1
+            fi
+          done
           sha256sum *.apk *.tar.gz *.exe *.zip > SHA256SUMS.txt
           ls -lh
           cat SHA256SUMS.txt BUILD-INFO.txt
